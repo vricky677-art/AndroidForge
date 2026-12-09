@@ -199,6 +199,11 @@ jobs:
       - name: Switch JAVA_HOME to detected version
         run: |
           JDK_VER="${{ steps.toolchain.outputs.jdk_version }}"
+          # Flutter's Gradle plugin needs JDK 17+, so never use 8/11 for Flutter projects
+          if [ "${{ steps.toolchain.outputs.needs_flutter }}" = "true" ] && { [ "$JDK_VER" = "8" ] || [ "$JDK_VER" = "11" ]; }; then
+            echo "Flutter project detected with JDK $JDK_VER — forcing JDK 17"
+            JDK_VER=17
+          fi
           case "$JDK_VER" in
             8)  NEW_JH=/usr/lib/jvm/java-8-openjdk-amd64 ;;
             11) NEW_JH=/usr/lib/jvm/java-11-openjdk-amd64 ;;
@@ -210,7 +215,6 @@ jobs:
           echo "Switching JAVA_HOME from $JAVA_HOME → $NEW_JH"
           echo "JAVA_HOME=$NEW_JH" >> "$GITHUB_ENV"
           echo "$NEW_JH/bin" >> "$GITHUB_PATH"
-          # Sanity check
           java -version
 
       # ---------------------------------------------------------------------
@@ -255,19 +259,33 @@ jobs:
       - name: Switch Flutter version (if needed)
         if: steps.toolchain.outputs.needs_flutter == 'true'
         run: |
+          git config --global --add safe.directory '*'
           DETECTED="${{ steps.toolchain.outputs.flutter_version }}"
-          CURRENT=$(flutter --version | head -1 | awk '{print $4}')
-          echo "Project Flutter version: $DETECTED, image version: $CURRENT"
-          if [ "$DETECTED" != "$CURRENT" ] && [ -n "$DETECTED" ]; then
-            echo "Project wants Flutter $DETECTED — installing via the Flutter version manager..."
-            flutter downgrade "$DETECTED" 2>/dev/null || flutter --version "$DETECTED" 2>/dev/null || true
-            flutter --version
+          FLUTTER_ROOT=$(dirname "$(dirname "$(readlink -f "$(which flutter)")")")
+          CURRENT=$(flutter --version | head -1 | awk '{print $2}')
+          echo "Project Flutter version: '$DETECTED', image version: $CURRENT, root: $FLUTTER_ROOT"
+          if [ -n "$DETECTED" ] && [ "$DETECTED" != "$CURRENT" ]; then
+            echo "Switching Flutter SDK to $DETECTED via git tag..."
+            git -C "$FLUTTER_ROOT" fetch --tags --quiet || true
+            git -C "$FLUTTER_ROOT" checkout "$DETECTED" --quiet \
+              || echo "WARNING: could not switch to $DETECTED, keeping $CURRENT"
           else
             echo "✓ Flutter $CURRENT already satisfies the project"
           fi
-          # Make sure desktop + android are enabled
-          flutter config --enable-linux-desktop --enable-windows-desktop --enable-macos-desktop || true
-
+          flutter --version
+          flutter config --no-analytics || true
+      # ---------------------------------------------------------------------
+      - name: Write android/local.properties for Flutter
+        if: steps.toolchain.outputs.needs_flutter == 'true'
+        run: |
+          FLUTTER_ROOT=$(dirname "$(dirname "$(readlink -f "$(which flutter)")")")
+          ROOT="${{ steps.extract.outputs.project_root }}"
+          mkdir -p "$ROOT/android"
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "flutter.sdk=$FLUTTER_ROOT"
+          } > "$ROOT/android/local.properties"
+          cat "$ROOT/android/local.properties"
       # ---------------------------------------------------------------------
       # Step 8: Restore Gradle cache (per-project, across workflow runs)
       # ---------------------------------------------------------------------
